@@ -2,6 +2,7 @@
 
 pub mod gradient;
 pub mod mesh;
+pub mod pattern;
 
 use crate::math::color::Color;
 
@@ -10,6 +11,7 @@ pub use gradient::{
     RadialGradient, SpreadMode,
 };
 pub use mesh::{MAX_MESH_SUBDIVS, MeshGradient, MeshPatch, MeshPatchBuilder};
+pub use pattern::{ExtendMode, FilterMode, Image, ImagePattern, PatternOp, PatternScene, ScenePattern};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Paint {
@@ -18,6 +20,8 @@ pub enum Paint {
     RadialGradient(RadialGradient),
     ConicGradient(ConicGradient),
     MeshGradient(MeshGradient),
+    ImagePattern(ImagePattern),
+    ScenePattern(ScenePattern),
 }
 
 impl Default for Paint {
@@ -34,6 +38,8 @@ impl Paint {
             Self::RadialGradient(g) => g.bake(),
             Self::ConicGradient(g) => g.bake(),
             Self::MeshGradient(_) => {}
+            Self::ImagePattern(_) => {}
+            Self::ScenePattern(_) => {}
         }
     }
 }
@@ -70,5 +76,26 @@ impl From<MeshGradient> for Paint {
     #[inline]
     fn from(mesh: MeshGradient) -> Self {
         Self::MeshGradient(mesh)
+    }
+}
+
+impl From<ImagePattern> for Paint {
+    #[inline]
+    fn from(pat: ImagePattern) -> Self {
+        Self::ImagePattern(pat)
+    }
+}
+
+impl From<Image> for Paint {
+    #[inline]
+    fn from(image: Image) -> Self {
+        Self::ImagePattern(ImagePattern::new(image))
+    }
+}
+
+impl From<ScenePattern> for Paint {
+    #[inline]
+    fn from(pat: ScenePattern) -> Self {
+        Self::ScenePattern(pat)
     }
 }
