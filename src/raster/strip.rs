@@ -451,6 +451,40 @@ impl TileRasterScratch {
             }
         }
     }
+
+    // Materializes a full 32x32 tile coverage mask (`u8` per pixel in row-major order).
+    pub fn rasterize_tile_mask_u8(
+        &mut self,
+        params: TileFillParams,
+        arena: &FrameArena,
+        out: &mut [u8; TILE_AREA],
+    ) {
+        out.fill(0);
+        let w = params.tile_width.min(TILE_SIZE);
+        let h = params.tile_height.min(TILE_SIZE);
+        if w == 0 || h == 0 {
+            return;
+        }
+
+        match params.mode {
+            AntialiasMode::Analytic => self.accumulate_analytic(params.head_chunk, arena),
+            AntialiasMode::None => self.accumulate_crisp(params.head_chunk, arena),
+        }
+
+        let num_strips = h.div_ceil(STRIP_HEIGHT);
+        for s in 0..num_strips {
+            let base_py = s * STRIP_HEIGHT;
+            let rows = (h - base_py).min(STRIP_HEIGHT);
+            self.resolve_strip(s, params.backdrop, params.fill_rule, params.mode, w, rows);
+            for r in 0..rows {
+                let dst_off = (base_py + r) * TILE_SIZE;
+                let src_row = &self.cov_strip[r][..w];
+                for px in 0..w {
+                    out[dst_off + px] = cov_u16_to_u8(src_row[px]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

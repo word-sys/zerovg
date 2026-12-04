@@ -30,7 +30,7 @@ pub use paint::{
     InterpolationSpace, LinearGradient, MeshGradient, MeshPatch, MeshPatchBuilder, Paint,
     PatternOp, PatternScene, RadialGradient, ScenePattern, SpreadMode,
 };
-pub use raster::AntialiasMode;
+pub use raster::{AntialiasMode, LayerParams, MaskMode};
 pub use scene::Context;
 pub use surface::{PixelFormat, Surface, SurfaceMut, SurfaceRef};
 

@@ -150,17 +150,14 @@ impl TileBinner {
         }
     }
 
-    // Bins a range of clipped 24.8 EdgeSegs into 32x32 tiles with exact Stokes' backdrop winding.
-    pub fn bin_path(
+    // Internal Stokes' theorem segment binner returning touched tile-row range (min_ty, max_ty).
+    fn bin_edges_internal(
         &mut self,
         edge_range: Range<usize>,
-        fill_rule: FillRule,
-        cmd_index: u32,
-        flags: u8,
         arena: &mut FrameArena,
-    ) {
+    ) -> (usize, usize) {
         if edge_range.is_empty() || self.tiles_x == 0 || self.tiles_y == 0 {
-            return;
+            return (self.tiles_y, 0);
         }
         let tiles_x = self.tiles_x;
         let tiles_y = self.tiles_y;
@@ -339,10 +336,23 @@ impl TileBinner {
             }
         }
 
+        (min_ty, max_ty)
+    }
+
+    // Bins a range of clipped 24.8 EdgeSegs into 32x32 tiles with exact Stokes' backdrop winding.
+    pub fn bin_path(
+        &mut self,
+        edge_range: Range<usize>,
+        fill_rule: FillRule,
+        cmd_index: u32,
+        flags: u8,
+        arena: &mut FrameArena,
+    ) {
+        let (min_ty, max_ty) = self.bin_edges_internal(edge_range, arena);
         if min_ty > max_ty {
             return;
         }
-
+        let tiles_x = self.tiles_x;
         let cmd_flags = match fill_rule {
             FillRule::NonZero => flags & !TILE_FLAG_EVEN_ODD,
             FillRule::EvenOdd => flags | TILE_FLAG_EVEN_ODD,
@@ -391,6 +401,89 @@ impl TileBinner {
                             arena,
                         );
                     }
+                }
+            }
+        }
+    }
+
+    // Bins an arbitrary clip path across all tiles, emitting PushClip per tile:
+    // - boundary tiles: head_chunk != NO_CHUNK (rasterize 1 KB tile mask)
+    // - interior tiles: head_chunk == NO_CHUNK, backdrop == 1 (inherit parent clip)
+    // - exterior tiles: head_chunk == NO_CHUNK, backdrop == 0 (Empty clip, skip draws)
+    pub fn bin_clip_path(
+        &mut self,
+        edge_range: Range<usize>,
+        fill_rule: FillRule,
+        flags: u8,
+        arena: &mut FrameArena,
+    ) {
+        if self.tiles_x == 0 || self.tiles_y == 0 {
+            return;
+        }
+        let (min_ty, max_ty) = self.bin_edges_internal(edge_range, arena);
+        let tiles_x = self.tiles_x;
+        let tiles_y = self.tiles_y;
+        let cmd_flags = match fill_rule {
+            FillRule::NonZero => flags & !TILE_FLAG_EVEN_ODD,
+            FillRule::EvenOdd => flags | TILE_FLAG_EVEN_ODD,
+        };
+
+        let empty_cmd = TileCmd {
+            kind: TileCmdKind::PushClip,
+            flags: cmd_flags,
+            aux: 0,
+            cmd_index: 0,
+            head_chunk: NO_CHUNK,
+            backdrop: 0,
+        };
+
+        for ty in 0..tiles_y {
+            let row_base = ty * tiles_x;
+            if min_ty > max_ty || ty < min_ty || ty > max_ty {
+                for tx in 0..tiles_x {
+                    self.push_tile_cmd(row_base + tx, empty_cmd, arena);
+                }
+                continue;
+            }
+            let mut backdrop = 0i32;
+            for tx in 0..tiles_x {
+                let tid = row_base + tx;
+                backdrop = backdrop.wrapping_add(self.backdrop_delta[tid]);
+                self.backdrop_delta[tid] = 0;
+
+                let head = self.path_heads[tid];
+                self.path_heads[tid] = NO_CHUNK;
+
+                if head != NO_CHUNK {
+                    self.push_tile_cmd(
+                        tid,
+                        TileCmd {
+                            kind: TileCmdKind::PushClip,
+                            flags: cmd_flags,
+                            aux: 0,
+                            cmd_index: 0,
+                            head_chunk: head,
+                            backdrop,
+                        },
+                        arena,
+                    );
+                } else {
+                    let covered = match fill_rule {
+                        FillRule::NonZero => backdrop != 0,
+                        FillRule::EvenOdd => (backdrop & 1) != 0,
+                    };
+                    self.push_tile_cmd(
+                        tid,
+                        TileCmd {
+                            kind: TileCmdKind::PushClip,
+                            flags: cmd_flags,
+                            aux: 0,
+                            cmd_index: 0,
+                            head_chunk: NO_CHUNK,
+                            backdrop: if covered { 1 } else { 0 },
+                        },
+                        arena,
+                    );
                 }
             }
         }

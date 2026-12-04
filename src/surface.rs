@@ -665,6 +665,18 @@ impl<'a> SurfaceMut<'a> {
     }
 
     #[inline]
+    pub fn as_mut(&mut self) -> SurfaceMut<'_> {
+        SurfaceMut {
+            data: self.data,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            format: self.format,
+            color_space: self.color_space,
+        }
+    }
+
+    #[inline]
     pub fn row(&self, y: u32) -> Option<&[u8]> {
         self.as_ref().row(y)
     }
