@@ -1,11 +1,13 @@
 #![forbid(unsafe_code)]
 
+pub mod blend;
 pub mod gradient;
 pub mod mesh;
 pub mod pattern;
 
 use crate::math::color::Color;
 
+pub use blend::BlendMode;
 pub use gradient::{
     ColorStop, ConicGradient, GRADIENT_RAMP_LEN, GradientRamp, InterpolationSpace, LinearGradient,
     RadialGradient, SpreadMode,

@@ -14,17 +14,21 @@ use crate::math::color::{Color, LinearRgba16, LinearRgbaF32};
 use crate::math::dither::DitherMode;
 use crate::math::float::clamp_finite_f32;
 use crate::paint::Paint;
+use crate::paint::blend::{
+    BlendMode, blend_cov_span_mode_f32, blend_cov_span_mode_u16, blend_pixel_cov_f32,
+    blend_pixel_cov_u16, blend_pixel_f32, blend_pixel_u16, blend_span_mode_f32,
+    blend_span_mode_u16, fill_cov_span_blend_f32, fill_cov_span_blend_u16,
+    fill_solid_span_blend_f32, fill_solid_span_blend_u16, fill_solid_tile_blend_f32,
+    fill_solid_tile_blend_u16,
+};
 use crate::paint::gradient::PreparedGradient;
 use crate::paint::mesh::{MeshTileScratch16, MeshTileScratchF32, PreparedMesh};
 use crate::paint::pattern::{
     PreparedImagePattern, PreparedScenePattern, ScenePatternScratch16, ScenePatternScratchF32,
 };
 use crate::raster::simd::{
-    TileBuffer16, TileBufferF32, blend_cov_span_src_over_f32, blend_cov_span_src_over_u16,
-    blend_span_src_over_f32, blend_span_src_over_u16, fill_cov_span_src_over_f32,
-    fill_cov_span_src_over_u16, fill_solid_span_src_over_f32, fill_solid_span_src_over_u16,
-    fill_solid_tile_src_over_f32, fill_solid_tile_src_over_u16, load_tile_f32, load_tile_u16,
-    store_tile_f32, store_tile_u16, surface_uses_f32_pipeline,
+    TileBuffer16, TileBufferF32, load_tile_f32, load_tile_u16, store_tile_f32, store_tile_u16,
+    surface_uses_f32_pipeline,
 };
 use crate::raster::{AntialiasMode, CoverageSpan, TileFillParams, TileRasterScratch};
 use crate::surface::{Surface, SurfaceMut};
@@ -34,6 +38,7 @@ use crate::tile::{TILE_FLAG_CRISP_EDGES, TILE_FLAG_OPAQUE, TileBinner};
 struct ContextState {
     transform: Affine2D,
     paint: Paint,
+    blend_mode: BlendMode,
     fill_rule: FillRule,
     antialias: AntialiasMode,
     dither_mode: DitherMode,
@@ -53,6 +58,7 @@ impl Default for ContextState {
         Self {
             transform: Affine2D::IDENTITY,
             paint: Paint::Solid(Color::BLACK),
+            blend_mode: BlendMode::SrcOver,
             fill_rule: FillRule::NonZero,
             antialias: AntialiasMode::Analytic,
             dither_mode: DitherMode::BlueNoise,
@@ -104,8 +110,8 @@ pub struct Context<'a> {
     mesh_scratch_f32: Option<Box<MeshTileScratchF32>>,
     pattern_scratch16: Option<Box<ScenePatternScratch16>>,
     pattern_scratch_f32: Option<Box<ScenePatternScratchF32>>,
-    draw_paints16: Vec<DrawPaint16>,
-    draw_paints_f32: Vec<DrawPaintF32>,
+    draw_paints16: Vec<(DrawPaint16, BlendMode)>,
+    draw_paints_f32: Vec<(DrawPaintF32, BlendMode)>,
     draw_gradients: Vec<PreparedGradient>,
     draw_meshes: Vec<PreparedMesh>,
     draw_images: Vec<PreparedImagePattern>,
@@ -274,6 +280,16 @@ impl<'a> Context<'a> {
             Paint::Solid(c) => c,
             _ => Color::TRANSPARENT,
         }
+    }
+
+    #[inline]
+    pub fn set_blend_mode(&mut self, mode: BlendMode) {
+        self.state.blend_mode = mode;
+    }
+
+    #[inline]
+    pub fn blend_mode(&self) -> BlendMode {
+        self.state.blend_mode
     }
 
     #[inline]
@@ -622,17 +638,44 @@ impl<'a> Context<'a> {
 
     pub fn paint_with_alpha(&mut self, alpha: f32) {
         let a = clamp_finite_f32(alpha, 0.0, 1.0);
-        if a <= 0.0 {
+        let blend = self.state.blend_mode;
+        if a <= 0.0 || blend.is_dst_noop() {
+            return;
+        }
+        if blend == BlendMode::Clear {
+            if a >= 1.0 {
+                self.clear(Color::TRANSPARENT);
+                return;
+            }
+            let Some((cmd_index, _)) = self.push_draw_paint_with_blend(
+                &Paint::Solid(Color::new(0.0, 0.0, 0.0, a)),
+                self.state.transform,
+                1.0,
+                BlendMode::DstOut,
+            ) else {
+                return;
+            };
+            self.binner.push_cmd_to_all_tiles(
+                TileCmd {
+                    kind: TileCmdKind::SolidTile,
+                    flags: 0,
+                    aux: 0,
+                    cmd_index,
+                    head_chunk: NO_CHUNK,
+                    backdrop: 1,
+                },
+                &mut self.arena,
+            );
             return;
         }
         if let Paint::Solid(c) = self.state.paint {
             let color = c.with_alpha(clamp_finite_f32(c.a, 0.0, 1.0) * a);
-            let Some((cmd_index, is_opaque)) =
+            let Some((cmd_index, overwrites)) =
                 self.push_draw_paint(&Paint::Solid(color), self.state.transform, 1.0)
             else {
                 return;
             };
-            if is_opaque {
+            if overwrites {
                 self.clear(color);
                 return;
             }
@@ -650,11 +693,11 @@ impl<'a> Context<'a> {
             return;
         }
         let paint = self.state.paint.clone();
-        let Some((cmd_index, is_opaque)) = self.push_draw_paint(&paint, self.state.transform, a)
+        let Some((cmd_index, overwrites)) = self.push_draw_paint(&paint, self.state.transform, a)
         else {
             return;
         };
-        let mut flags = if is_opaque { TILE_FLAG_OPAQUE } else { 0 };
+        let mut flags = if overwrites { TILE_FLAG_OPAQUE } else { 0 };
         if self.state.antialias == AntialiasMode::None {
             flags |= TILE_FLAG_CRISP_EDGES;
         }
@@ -666,7 +709,8 @@ impl<'a> Context<'a> {
             head_chunk: NO_CHUNK,
             backdrop: 1,
         };
-        if matches!(paint, Paint::MeshGradient(_)) {
+        let sparse_ok = blend.is_noop_when_src_transparent();
+        if sparse_ok && matches!(paint, Paint::MeshGradient(_)) {
             let mesh = &self.draw_meshes[self.draw_meshes.len() - 1];
             let count = mesh.tile_count().min(self.binner.tile_count());
             for tid in 0..count {
@@ -674,7 +718,7 @@ impl<'a> Context<'a> {
                     self.binner.push_tile_cmd(tid, cmd, &mut self.arena);
                 }
             }
-        } else if matches!(paint, Paint::ScenePattern(_)) {
+        } else if sparse_ok && matches!(paint, Paint::ScenePattern(_)) {
             let sp = &self.draw_scene_patterns[self.draw_scene_patterns.len() - 1];
             let count = self.binner.tile_count();
             for tid in 0..count {
@@ -746,6 +790,33 @@ impl<'a> Context<'a> {
         ctm: Affine2D,
         alpha_scale: f32,
     ) -> Option<(u32, bool)> {
+        self.push_draw_paint_with_blend(paint, ctm, alpha_scale, self.state.blend_mode)
+    }
+
+    fn push_draw_paint_with_blend(
+        &mut self,
+        paint: &Paint,
+        ctm: Affine2D,
+        alpha_scale: f32,
+        blend: BlendMode,
+    ) -> Option<(u32, bool)> {
+        if blend.is_dst_noop() {
+            return None;
+        }
+        if blend == BlendMode::Clear {
+            let cmd_idx = if self.use_f32 {
+                let idx = self.draw_paints_f32.len() as u32;
+                self.draw_paints_f32
+                    .push((DrawPaintF32::Solid(LinearRgbaF32::TRANSPARENT), blend));
+                idx
+            } else {
+                let idx = self.draw_paints16.len() as u32;
+                self.draw_paints16
+                    .push((DrawPaint16::Solid(LinearRgba16::TRANSPARENT), blend));
+                idx
+            };
+            return Some((cmd_idx, true));
+        }
         match paint {
             Paint::Solid(color) => {
                 let c = if alpha_scale < 1.0 {
@@ -755,49 +826,64 @@ impl<'a> Context<'a> {
                 };
                 if self.use_f32 {
                     let lin = c.to_linear_f32();
-                    if lin.a <= 0.0 && lin.r == 0.0 && lin.g == 0.0 && lin.b == 0.0 {
+                    if blend.is_noop_when_src_transparent()
+                        && lin.a <= 0.0
+                        && lin.r == 0.0
+                        && lin.g == 0.0
+                        && lin.b == 0.0
+                    {
                         return None;
                     }
                     let idx = self.draw_paints_f32.len() as u32;
-                    self.draw_paints_f32.push(DrawPaintF32::Solid(lin));
-                    Some((idx, lin.a >= 1.0))
+                    self.draw_paints_f32.push((DrawPaintF32::Solid(lin), blend));
+                    let overwrites =
+                        blend == BlendMode::Src || (lin.a >= 1.0 && blend.overwrites_dst_when_src_opaque());
+                    Some((idx, overwrites))
                 } else {
                     let lin = c.to_linear_rgba16();
-                    if lin.a == 0 {
+                    if blend.is_noop_when_src_transparent() && lin.a == 0 {
                         return None;
                     }
                     let idx = self.draw_paints16.len() as u32;
-                    self.draw_paints16.push(DrawPaint16::Solid(lin));
-                    Some((idx, lin.a == 65535))
+                    self.draw_paints16.push((DrawPaint16::Solid(lin), blend));
+                    let overwrites =
+                        blend == BlendMode::Src || (lin.a == 65535 && blend.overwrites_dst_when_src_opaque());
+                    Some((idx, overwrites))
                 }
             }
             Paint::LinearGradient(g) => {
                 let prep = PreparedGradient::prepare_linear(g, ctm, alpha_scale, self.use_f32)?;
-                Some(self.push_prepared_gradient(prep))
+                Some(self.push_prepared_gradient(prep, blend))
             }
             Paint::RadialGradient(g) => {
                 let prep = PreparedGradient::prepare_radial(g, ctm, alpha_scale, self.use_f32)?;
-                Some(self.push_prepared_gradient(prep))
+                Some(self.push_prepared_gradient(prep, blend))
             }
             Paint::ConicGradient(g) => {
                 let prep = PreparedGradient::prepare_conic(g, ctm, alpha_scale, self.use_f32)?;
-                Some(self.push_prepared_gradient(prep))
+                Some(self.push_prepared_gradient(prep, blend))
             }
             Paint::MeshGradient(m) => {
                 let w = self.surface.width();
                 let h = self.surface.height();
-                let prep =
-                    PreparedMesh::prepare(m, ctm, alpha_scale, w, h, self.state.tolerance)?;
-                Some(self.push_prepared_mesh(prep))
+                if let Some(prep) =
+                    PreparedMesh::prepare(m, ctm, alpha_scale, w, h, self.state.tolerance)
+                {
+                    Some(self.push_prepared_mesh(prep, blend))
+                } else if !blend.is_noop_when_src_transparent() {
+                    self.push_draw_paint_with_blend(&Paint::Solid(Color::TRANSPARENT), ctm, 1.0, blend)
+                } else {
+                    None
+                }
             }
             Paint::ImagePattern(ip) => {
                 let prep = PreparedImagePattern::prepare(ip, ctm, alpha_scale)?;
-                Some(self.push_prepared_image(prep))
+                Some(self.push_prepared_image(prep, blend))
             }
             Paint::ScenePattern(sp) => {
                 let w = self.surface.width();
                 let h = self.surface.height();
-                let prep = PreparedScenePattern::prepare(
+                if let Some(prep) = PreparedScenePattern::prepare(
                     sp,
                     ctm,
                     alpha_scale,
@@ -806,73 +892,91 @@ impl<'a> Context<'a> {
                     self.state.tolerance,
                     self.state.antialias,
                     self.use_f32,
-                )?;
-                Some(self.push_prepared_scene_pattern(prep))
+                ) {
+                    Some(self.push_prepared_scene_pattern(prep, blend))
+                } else if !blend.is_noop_when_src_transparent() {
+                    self.push_draw_paint_with_blend(&Paint::Solid(Color::TRANSPARENT), ctm, 1.0, blend)
+                } else {
+                    None
+                }
             }
         }
     }
 
-    fn push_prepared_gradient(&mut self, prep: PreparedGradient) -> (u32, bool) {
-        let is_opaque = prep.is_opaque();
+    fn push_prepared_gradient(&mut self, prep: PreparedGradient, blend: BlendMode) -> (u32, bool) {
+        let overwrites =
+            blend == BlendMode::Src || (prep.is_opaque() && blend.overwrites_dst_when_src_opaque());
         let grad_idx = self.draw_gradients.len();
         self.draw_gradients.push(prep);
         let cmd_idx = if self.use_f32 {
             let idx = self.draw_paints_f32.len() as u32;
-            self.draw_paints_f32.push(DrawPaintF32::Gradient(grad_idx));
+            self.draw_paints_f32
+                .push((DrawPaintF32::Gradient(grad_idx), blend));
             idx
         } else {
             let idx = self.draw_paints16.len() as u32;
-            self.draw_paints16.push(DrawPaint16::Gradient(grad_idx));
+            self.draw_paints16
+                .push((DrawPaint16::Gradient(grad_idx), blend));
             idx
         };
-        (cmd_idx, is_opaque)
+        (cmd_idx, overwrites)
     }
 
-    fn push_prepared_mesh(&mut self, prep: PreparedMesh) -> (u32, bool) {
+    fn push_prepared_mesh(&mut self, prep: PreparedMesh, blend: BlendMode) -> (u32, bool) {
         let mesh_idx = self.draw_meshes.len();
         self.draw_meshes.push(prep);
         let cmd_idx = if self.use_f32 {
             let idx = self.draw_paints_f32.len() as u32;
-            self.draw_paints_f32.push(DrawPaintF32::Mesh(mesh_idx));
+            self.draw_paints_f32
+                .push((DrawPaintF32::Mesh(mesh_idx), blend));
             idx
         } else {
             let idx = self.draw_paints16.len() as u32;
-            self.draw_paints16.push(DrawPaint16::Mesh(mesh_idx));
+            self.draw_paints16
+                .push((DrawPaint16::Mesh(mesh_idx), blend));
             idx
         };
-        (cmd_idx, false)
+        (cmd_idx, blend == BlendMode::Src)
     }
 
-    fn push_prepared_image(&mut self, prep: PreparedImagePattern) -> (u32, bool) {
-        let is_opaque = prep.is_opaque();
+    fn push_prepared_image(&mut self, prep: PreparedImagePattern, blend: BlendMode) -> (u32, bool) {
+        let overwrites =
+            blend == BlendMode::Src || (prep.is_opaque() && blend.overwrites_dst_when_src_opaque());
         let img_idx = self.draw_images.len();
         self.draw_images.push(prep);
         let cmd_idx = if self.use_f32 {
             let idx = self.draw_paints_f32.len() as u32;
-            self.draw_paints_f32.push(DrawPaintF32::Image(img_idx));
+            self.draw_paints_f32
+                .push((DrawPaintF32::Image(img_idx), blend));
             idx
         } else {
             let idx = self.draw_paints16.len() as u32;
-            self.draw_paints16.push(DrawPaint16::Image(img_idx));
+            self.draw_paints16
+                .push((DrawPaint16::Image(img_idx), blend));
             idx
         };
-        (cmd_idx, is_opaque)
+        (cmd_idx, overwrites)
     }
 
-    fn push_prepared_scene_pattern(&mut self, prep: PreparedScenePattern) -> (u32, bool) {
+    fn push_prepared_scene_pattern(
+        &mut self,
+        prep: PreparedScenePattern,
+        blend: BlendMode,
+    ) -> (u32, bool) {
         let sp_idx = self.draw_scene_patterns.len();
         self.draw_scene_patterns.push(prep);
         let cmd_idx = if self.use_f32 {
             let idx = self.draw_paints_f32.len() as u32;
             self.draw_paints_f32
-                .push(DrawPaintF32::ScenePattern(sp_idx));
+                .push((DrawPaintF32::ScenePattern(sp_idx), blend));
             idx
         } else {
             let idx = self.draw_paints16.len() as u32;
-            self.draw_paints16.push(DrawPaint16::ScenePattern(sp_idx));
+            self.draw_paints16
+                .push((DrawPaint16::ScenePattern(sp_idx), blend));
             idx
         };
-        (cmd_idx, false)
+        (cmd_idx, blend == BlendMode::Src)
     }
 
     fn fill_internal(
@@ -1009,15 +1113,17 @@ impl<'a> Context<'a> {
                     }
 
                     for cmd in self.binner.tile_cmds(tid, &self.arena) {
-                        match self.draw_paints_f32[cmd.cmd_index as usize] {
+                        let (paint_kind, blend) = self.draw_paints_f32[cmd.cmd_index as usize];
+                        match paint_kind {
                             DrawPaintF32::Solid(src) => match cmd.kind {
                                 TileCmdKind::Clear => self.tile_buf_f32.clear_rect(tw, th, src),
                                 TileCmdKind::SolidTile => {
-                                    fill_solid_tile_src_over_f32(
+                                    fill_solid_tile_blend_f32(
                                         &mut self.tile_buf_f32,
                                         tw,
                                         th,
                                         src,
+                                        blend,
                                     );
                                 }
                                 TileCmdKind::PathFill => {
@@ -1028,16 +1134,18 @@ impl<'a> Context<'a> {
                                         &self.arena,
                                         |span| match span {
                                             CoverageSpan::Solid { y, x0, x1 } => {
-                                                fill_solid_span_src_over_f32(
+                                                fill_solid_span_blend_f32(
                                                     &mut tile_buf.row_mut(y)[x0..x1],
                                                     src,
+                                                    blend,
                                                 );
                                             }
                                             CoverageSpan::Fractional { y, x0, cov } => {
-                                                fill_cov_span_src_over_f32(
+                                                fill_cov_span_blend_f32(
                                                     &mut tile_buf.row_mut(y)[x0..x0 + cov.len()],
                                                     cov,
                                                     src,
+                                                    blend,
                                                 );
                                             }
                                         },
@@ -1047,9 +1155,11 @@ impl<'a> Context<'a> {
                             },
                             DrawPaintF32::Gradient(grad_idx) => {
                                 let grad = &self.draw_gradients[grad_idx];
+                                let direct_write = blend == BlendMode::Src
+                                    || (grad.is_opaque() && blend.overwrites_dst_when_src_opaque());
                                 match cmd.kind {
                                     TileCmdKind::Clear | TileCmdKind::SolidTile => {
-                                        if grad.is_opaque() || cmd.kind == TileCmdKind::Clear {
+                                        if direct_write || cmd.kind == TileCmdKind::Clear {
                                             for py in 0..th {
                                                 grad.eval_span_f32(
                                                     ox,
@@ -1064,9 +1174,10 @@ impl<'a> Context<'a> {
                                                     oy + py,
                                                     &mut span_buf[..tw],
                                                 );
-                                                blend_span_src_over_f32(
+                                                blend_span_mode_f32(
                                                     &mut self.tile_buf_f32.row_mut(py)[..tw],
                                                     &span_buf[..tw],
+                                                    blend,
                                                 );
                                             }
                                         }
@@ -1079,7 +1190,7 @@ impl<'a> Context<'a> {
                                             &self.arena,
                                             |span| match span {
                                                 CoverageSpan::Solid { y, x0, x1 } => {
-                                                    if grad.is_opaque() {
+                                                    if direct_write {
                                                         grad.eval_span_f32(
                                                             ox + x0,
                                                             oy + y,
@@ -1092,9 +1203,10 @@ impl<'a> Context<'a> {
                                                             oy + y,
                                                             &mut span_buf[..len],
                                                         );
-                                                        blend_span_src_over_f32(
+                                                        blend_span_mode_f32(
                                                             &mut tile_buf.row_mut(y)[x0..x1],
                                                             &span_buf[..len],
+                                                            blend,
                                                         );
                                                     }
                                                 }
@@ -1105,10 +1217,11 @@ impl<'a> Context<'a> {
                                                         oy + y,
                                                         &mut span_buf[..len],
                                                     );
-                                                    blend_cov_span_src_over_f32(
+                                                    blend_cov_span_mode_f32(
                                                         &mut tile_buf.row_mut(y)[x0..x0 + len],
                                                         cov,
                                                         &span_buf[..len],
+                                                        blend,
                                                     );
                                                 }
                                             },
@@ -1119,26 +1232,71 @@ impl<'a> Context<'a> {
                             }
                             DrawPaintF32::Mesh(mesh_idx) => {
                                 let mesh = &self.draw_meshes[mesh_idx];
-                                if !mesh.tile_has_tris(tid) {
-                                    continue;
-                                }
+                                let skip_transparent = blend.is_noop_when_src_transparent();
                                 let mode = if (cmd.flags & TILE_FLAG_CRISP_EDGES) != 0 {
                                     AntialiasMode::None
                                 } else {
                                     AntialiasMode::Analytic
                                 };
-                                let mesh_scratch = self
-                                    .mesh_scratch_f32
-                                    .get_or_insert_with(|| Box::new(MeshTileScratchF32::new()));
-                                mesh.rasterize_tile_f32(tx, ty, tw, th, mode, mesh_scratch);
-                                if mesh_scratch.is_empty() {
+                                let has_mesh = if mesh.tile_has_tris(tid) {
+                                    let mesh_scratch = self
+                                        .mesh_scratch_f32
+                                        .get_or_insert_with(|| Box::new(MeshTileScratchF32::new()));
+                                    mesh.rasterize_tile_f32(tx, ty, tw, th, mode, mesh_scratch);
+                                    !mesh_scratch.is_empty()
+                                } else {
+                                    false
+                                };
+                                if !has_mesh {
+                                    if skip_transparent {
+                                        continue;
+                                    }
+                                    match cmd.kind {
+                                        TileCmdKind::Clear | TileCmdKind::SolidTile => {
+                                            fill_solid_tile_blend_f32(
+                                                &mut self.tile_buf_f32,
+                                                tw,
+                                                th,
+                                                LinearRgbaF32::TRANSPARENT,
+                                                blend,
+                                            );
+                                        }
+                                        TileCmdKind::PathFill => {
+                                            let params = TileFillParams::from_cmd(cmd, tw, th);
+                                            let tile_buf = &mut self.tile_buf_f32;
+                                            self.scratch.rasterize_tile_spans(
+                                                params,
+                                                &self.arena,
+                                                |span| match span {
+                                                    CoverageSpan::Solid { y, x0, x1 } => {
+                                                        fill_solid_span_blend_f32(
+                                                            &mut tile_buf.row_mut(y)[x0..x1],
+                                                            LinearRgbaF32::TRANSPARENT,
+                                                            blend,
+                                                        );
+                                                    }
+                                                    CoverageSpan::Fractional { y, x0, cov } => {
+                                                        fill_cov_span_blend_f32(
+                                                            &mut tile_buf.row_mut(y)
+                                                                [x0..x0 + cov.len()],
+                                                            cov,
+                                                            LinearRgbaF32::TRANSPARENT,
+                                                            blend,
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        _ => {}
+                                    }
                                     continue;
                                 }
+                                let mesh_scratch = self.mesh_scratch_f32.as_ref().unwrap();
                                 match cmd.kind {
                                     TileCmdKind::Clear | TileCmdKind::SolidTile => {
                                         for py in 0..th {
                                             let mask = mesh_scratch.row_mask(py);
-                                            if mask == 0 {
+                                            if mask == 0 && skip_transparent {
                                                 continue;
                                             }
                                             let dst_row = &mut self.tile_buf_f32.row_mut(py)[..tw];
@@ -1146,13 +1304,18 @@ impl<'a> Context<'a> {
                                                 if (mask & (1u32 << px)) != 0 {
                                                     let s =
                                                         mesh_scratch.resolve_pixel(px, py, mode);
-                                                    *dst = s.src_over(*dst);
+                                                    *dst = blend_pixel_f32(s, *dst, blend);
+                                                } else if !skip_transparent {
+                                                    *dst = blend_pixel_f32(
+                                                        LinearRgbaF32::TRANSPARENT,
+                                                        *dst,
+                                                        blend,
+                                                    );
                                                 }
                                             }
                                         }
                                     }
                                     TileCmdKind::PathFill => {
-                                        const INV65535: f32 = 1.0 / 65535.0;
                                         let params = TileFillParams::from_cmd(cmd, tw, th);
                                         let tile_buf = &mut self.tile_buf_f32;
                                         self.scratch.rasterize_tile_spans(
@@ -1161,7 +1324,7 @@ impl<'a> Context<'a> {
                                             |span| match span {
                                                 CoverageSpan::Solid { y, x0, x1 } => {
                                                     let mask = mesh_scratch.row_mask(y);
-                                                    if mask == 0 {
+                                                    if mask == 0 && skip_transparent {
                                                         return;
                                                     }
                                                     let dst_row = tile_buf.row_mut(y);
@@ -1174,29 +1337,43 @@ impl<'a> Context<'a> {
                                                         if (mask & (1u32 << px)) != 0 {
                                                             let s = mesh_scratch
                                                                 .resolve_pixel(px, y, mode);
-                                                            *dst = s.src_over(*dst);
+                                                            *dst = blend_pixel_f32(s, *dst, blend);
+                                                        } else if !skip_transparent {
+                                                            *dst = blend_pixel_f32(
+                                                                LinearRgbaF32::TRANSPARENT,
+                                                                *dst,
+                                                                blend,
+                                                            );
                                                         }
                                                     }
                                                 }
                                                 CoverageSpan::Fractional { y, x0, cov } => {
                                                     let mask = mesh_scratch.row_mask(y);
-                                                    if mask == 0 {
+                                                    if mask == 0 && skip_transparent {
                                                         return;
                                                     }
                                                     let dst_row = tile_buf.row_mut(y);
                                                     for (i, &c) in cov.iter().enumerate() {
                                                         let px = x0 + i;
-                                                        if c != 0 && (mask & (1u32 << px)) != 0 {
+                                                        if c == 0 {
+                                                            continue;
+                                                        }
+                                                        if (mask & (1u32 << px)) != 0 {
                                                             let s = mesh_scratch
                                                                 .resolve_pixel(px, y, mode);
-                                                            let cf = (c as f32) * INV65535;
-                                                            let sc = LinearRgbaF32::new(
-                                                                s.r * cf,
-                                                                s.g * cf,
-                                                                s.b * cf,
-                                                                s.a * cf,
+                                                            dst_row[px] = blend_pixel_cov_f32(
+                                                                s,
+                                                                dst_row[px],
+                                                                c,
+                                                                blend,
                                                             );
-                                                            dst_row[px] = sc.src_over(dst_row[px]);
+                                                        } else if !skip_transparent {
+                                                            dst_row[px] = blend_pixel_cov_f32(
+                                                                LinearRgbaF32::TRANSPARENT,
+                                                                dst_row[px],
+                                                                c,
+                                                                blend,
+                                                            );
                                                         }
                                                     }
                                                 }
@@ -1208,9 +1385,11 @@ impl<'a> Context<'a> {
                             }
                             DrawPaintF32::Image(img_idx) => {
                                 let img = &self.draw_images[img_idx];
+                                let direct_write = blend == BlendMode::Src
+                                    || (img.is_opaque() && blend.overwrites_dst_when_src_opaque());
                                 match cmd.kind {
                                     TileCmdKind::Clear | TileCmdKind::SolidTile => {
-                                        if img.is_opaque() || cmd.kind == TileCmdKind::Clear {
+                                        if direct_write || cmd.kind == TileCmdKind::Clear {
                                             for py in 0..th {
                                                 img.eval_span_f32(
                                                     ox,
@@ -1221,9 +1400,10 @@ impl<'a> Context<'a> {
                                         } else {
                                             for py in 0..th {
                                                 img.eval_span_f32(ox, oy + py, &mut span_buf[..tw]);
-                                                blend_span_src_over_f32(
+                                                blend_span_mode_f32(
                                                     &mut self.tile_buf_f32.row_mut(py)[..tw],
                                                     &span_buf[..tw],
+                                                    blend,
                                                 );
                                             }
                                         }
@@ -1236,7 +1416,7 @@ impl<'a> Context<'a> {
                                             &self.arena,
                                             |span| match span {
                                                 CoverageSpan::Solid { y, x0, x1 } => {
-                                                    if img.is_opaque() {
+                                                    if direct_write {
                                                         img.eval_span_f32(
                                                             ox + x0,
                                                             oy + y,
@@ -1249,9 +1429,10 @@ impl<'a> Context<'a> {
                                                             oy + y,
                                                             &mut span_buf[..len],
                                                         );
-                                                        blend_span_src_over_f32(
+                                                        blend_span_mode_f32(
                                                             &mut tile_buf.row_mut(y)[x0..x1],
                                                             &span_buf[..len],
+                                                            blend,
                                                         );
                                                     }
                                                 }
@@ -1262,10 +1443,11 @@ impl<'a> Context<'a> {
                                                         oy + y,
                                                         &mut span_buf[..len],
                                                     );
-                                                    blend_cov_span_src_over_f32(
+                                                    blend_cov_span_mode_f32(
                                                         &mut tile_buf.row_mut(y)[x0..x0 + len],
                                                         cov,
                                                         &span_buf[..len],
+                                                        blend,
                                                     );
                                                 }
                                             },
@@ -1276,22 +1458,67 @@ impl<'a> Context<'a> {
                             }
                             DrawPaintF32::ScenePattern(sp_idx) => {
                                 let sp = &self.draw_scene_patterns[sp_idx];
-                                if !sp.tile_has_content(tid) {
+                                let skip_transparent = blend.is_noop_when_src_transparent();
+                                let has_pat = if sp.tile_has_content(tid) {
+                                    let pat_scratch = self.pattern_scratch_f32.get_or_insert_with(
+                                        || Box::new(ScenePatternScratchF32::new()),
+                                    );
+                                    sp.rasterize_tile_f32(tx, ty, tw, th, pat_scratch)
+                                } else {
+                                    false
+                                };
+                                if !has_pat {
+                                    if skip_transparent {
+                                        continue;
+                                    }
+                                    match cmd.kind {
+                                        TileCmdKind::Clear | TileCmdKind::SolidTile => {
+                                            fill_solid_tile_blend_f32(
+                                                &mut self.tile_buf_f32,
+                                                tw,
+                                                th,
+                                                LinearRgbaF32::TRANSPARENT,
+                                                blend,
+                                            );
+                                        }
+                                        TileCmdKind::PathFill => {
+                                            let params = TileFillParams::from_cmd(cmd, tw, th);
+                                            let tile_buf = &mut self.tile_buf_f32;
+                                            self.scratch.rasterize_tile_spans(
+                                                params,
+                                                &self.arena,
+                                                |span| match span {
+                                                    CoverageSpan::Solid { y, x0, x1 } => {
+                                                        fill_solid_span_blend_f32(
+                                                            &mut tile_buf.row_mut(y)[x0..x1],
+                                                            LinearRgbaF32::TRANSPARENT,
+                                                            blend,
+                                                        );
+                                                    }
+                                                    CoverageSpan::Fractional { y, x0, cov } => {
+                                                        fill_cov_span_blend_f32(
+                                                            &mut tile_buf.row_mut(y)
+                                                                [x0..x0 + cov.len()],
+                                                            cov,
+                                                            LinearRgbaF32::TRANSPARENT,
+                                                            blend,
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        _ => {}
+                                    }
                                     continue;
                                 }
-                                let pat_scratch = self
-                                    .pattern_scratch_f32
-                                    .get_or_insert_with(|| Box::new(ScenePatternScratchF32::new()));
-                                if !sp.rasterize_tile_f32(tx, ty, tw, th, pat_scratch) {
-                                    continue;
-                                }
-                                let pat_buf = pat_scratch.pat_buf();
+                                let pat_buf = self.pattern_scratch_f32.as_ref().unwrap().pat_buf();
                                 match cmd.kind {
                                     TileCmdKind::Clear | TileCmdKind::SolidTile => {
                                         for py in 0..th {
-                                            blend_span_src_over_f32(
+                                            blend_span_mode_f32(
                                                 &mut self.tile_buf_f32.row_mut(py)[..tw],
                                                 &pat_buf.row(py)[..tw],
+                                                blend,
                                             );
                                         }
                                     }
@@ -1303,17 +1530,19 @@ impl<'a> Context<'a> {
                                             &self.arena,
                                             |span| match span {
                                                 CoverageSpan::Solid { y, x0, x1 } => {
-                                                    blend_span_src_over_f32(
+                                                    blend_span_mode_f32(
                                                         &mut tile_buf.row_mut(y)[x0..x1],
                                                         &pat_buf.row(y)[x0..x1],
+                                                        blend,
                                                     );
                                                 }
                                                 CoverageSpan::Fractional { y, x0, cov } => {
                                                     let len = cov.len();
-                                                    blend_cov_span_src_over_f32(
+                                                    blend_cov_span_mode_f32(
                                                         &mut tile_buf.row_mut(y)[x0..x0 + len],
                                                         cov,
                                                         &pat_buf.row(y)[x0..x0 + len],
+                                                        blend,
                                                     );
                                                 }
                                             },
@@ -1359,15 +1588,17 @@ impl<'a> Context<'a> {
                     }
 
                     for cmd in self.binner.tile_cmds(tid, &self.arena) {
-                        match self.draw_paints16[cmd.cmd_index as usize] {
+                        let (paint_kind, blend) = self.draw_paints16[cmd.cmd_index as usize];
+                        match paint_kind {
                             DrawPaint16::Solid(src) => match cmd.kind {
                                 TileCmdKind::Clear => self.tile_buf16.clear_rect(tw, th, src),
                                 TileCmdKind::SolidTile => {
-                                    fill_solid_tile_src_over_u16(
+                                    fill_solid_tile_blend_u16(
                                         &mut self.tile_buf16,
                                         tw,
                                         th,
                                         src,
+                                        blend,
                                     );
                                 }
                                 TileCmdKind::PathFill => {
@@ -1378,16 +1609,18 @@ impl<'a> Context<'a> {
                                         &self.arena,
                                         |span| match span {
                                             CoverageSpan::Solid { y, x0, x1 } => {
-                                                fill_solid_span_src_over_u16(
+                                                fill_solid_span_blend_u16(
                                                     &mut tile_buf.row_mut(y)[x0..x1],
                                                     src,
+                                                    blend,
                                                 );
                                             }
                                             CoverageSpan::Fractional { y, x0, cov } => {
-                                                fill_cov_span_src_over_u16(
+                                                fill_cov_span_blend_u16(
                                                     &mut tile_buf.row_mut(y)[x0..x0 + cov.len()],
                                                     cov,
                                                     src,
+                                                    blend,
                                                 );
                                             }
                                         },
@@ -1397,9 +1630,11 @@ impl<'a> Context<'a> {
                             },
                             DrawPaint16::Gradient(grad_idx) => {
                                 let grad = &self.draw_gradients[grad_idx];
+                                let direct_write = blend == BlendMode::Src
+                                    || (grad.is_opaque() && blend.overwrites_dst_when_src_opaque());
                                 match cmd.kind {
                                     TileCmdKind::Clear | TileCmdKind::SolidTile => {
-                                        if grad.is_opaque() || cmd.kind == TileCmdKind::Clear {
+                                        if direct_write || cmd.kind == TileCmdKind::Clear {
                                             for py in 0..th {
                                                 grad.eval_span_u16(
                                                     ox,
@@ -1414,9 +1649,10 @@ impl<'a> Context<'a> {
                                                     oy + py,
                                                     &mut span_buf[..tw],
                                                 );
-                                                blend_span_src_over_u16(
+                                                blend_span_mode_u16(
                                                     &mut self.tile_buf16.row_mut(py)[..tw],
                                                     &span_buf[..tw],
+                                                    blend,
                                                 );
                                             }
                                         }
@@ -1429,7 +1665,7 @@ impl<'a> Context<'a> {
                                             &self.arena,
                                             |span| match span {
                                                 CoverageSpan::Solid { y, x0, x1 } => {
-                                                    if grad.is_opaque() {
+                                                    if direct_write {
                                                         grad.eval_span_u16(
                                                             ox + x0,
                                                             oy + y,
@@ -1442,9 +1678,10 @@ impl<'a> Context<'a> {
                                                             oy + y,
                                                             &mut span_buf[..len],
                                                         );
-                                                        blend_span_src_over_u16(
+                                                        blend_span_mode_u16(
                                                             &mut tile_buf.row_mut(y)[x0..x1],
                                                             &span_buf[..len],
+                                                            blend,
                                                         );
                                                     }
                                                 }
@@ -1455,10 +1692,11 @@ impl<'a> Context<'a> {
                                                         oy + y,
                                                         &mut span_buf[..len],
                                                     );
-                                                    blend_cov_span_src_over_u16(
+                                                    blend_cov_span_mode_u16(
                                                         &mut tile_buf.row_mut(y)[x0..x0 + len],
                                                         cov,
                                                         &span_buf[..len],
+                                                        blend,
                                                     );
                                                 }
                                             },
@@ -1469,26 +1707,71 @@ impl<'a> Context<'a> {
                             }
                             DrawPaint16::Mesh(mesh_idx) => {
                                 let mesh = &self.draw_meshes[mesh_idx];
-                                if !mesh.tile_has_tris(tid) {
-                                    continue;
-                                }
+                                let skip_transparent = blend.is_noop_when_src_transparent();
                                 let mode = if (cmd.flags & TILE_FLAG_CRISP_EDGES) != 0 {
                                     AntialiasMode::None
                                 } else {
                                     AntialiasMode::Analytic
                                 };
-                                let mesh_scratch = self
-                                    .mesh_scratch16
-                                    .get_or_insert_with(|| Box::new(MeshTileScratch16::new()));
-                                mesh.rasterize_tile_u16(tx, ty, tw, th, mode, mesh_scratch);
-                                if mesh_scratch.is_empty() {
+                                let has_mesh = if mesh.tile_has_tris(tid) {
+                                    let mesh_scratch = self
+                                        .mesh_scratch16
+                                        .get_or_insert_with(|| Box::new(MeshTileScratch16::new()));
+                                    mesh.rasterize_tile_u16(tx, ty, tw, th, mode, mesh_scratch);
+                                    !mesh_scratch.is_empty()
+                                } else {
+                                    false
+                                };
+                                if !has_mesh {
+                                    if skip_transparent {
+                                        continue;
+                                    }
+                                    match cmd.kind {
+                                        TileCmdKind::Clear | TileCmdKind::SolidTile => {
+                                            fill_solid_tile_blend_u16(
+                                                &mut self.tile_buf16,
+                                                tw,
+                                                th,
+                                                LinearRgba16::TRANSPARENT,
+                                                blend,
+                                            );
+                                        }
+                                        TileCmdKind::PathFill => {
+                                            let params = TileFillParams::from_cmd(cmd, tw, th);
+                                            let tile_buf = &mut self.tile_buf16;
+                                            self.scratch.rasterize_tile_spans(
+                                                params,
+                                                &self.arena,
+                                                |span| match span {
+                                                    CoverageSpan::Solid { y, x0, x1 } => {
+                                                        fill_solid_span_blend_u16(
+                                                            &mut tile_buf.row_mut(y)[x0..x1],
+                                                            LinearRgba16::TRANSPARENT,
+                                                            blend,
+                                                        );
+                                                    }
+                                                    CoverageSpan::Fractional { y, x0, cov } => {
+                                                        fill_cov_span_blend_u16(
+                                                            &mut tile_buf.row_mut(y)
+                                                                [x0..x0 + cov.len()],
+                                                            cov,
+                                                            LinearRgba16::TRANSPARENT,
+                                                            blend,
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        _ => {}
+                                    }
                                     continue;
                                 }
+                                let mesh_scratch = self.mesh_scratch16.as_ref().unwrap();
                                 match cmd.kind {
                                     TileCmdKind::Clear | TileCmdKind::SolidTile => {
                                         for py in 0..th {
                                             let mask = mesh_scratch.row_mask(py);
-                                            if mask == 0 {
+                                            if mask == 0 && skip_transparent {
                                                 continue;
                                             }
                                             let dst_row = &mut self.tile_buf16.row_mut(py)[..tw];
@@ -1496,7 +1779,13 @@ impl<'a> Context<'a> {
                                                 if (mask & (1u32 << px)) != 0 {
                                                     let s =
                                                         mesh_scratch.resolve_pixel(px, py, mode);
-                                                    *dst = s.src_over(*dst);
+                                                    *dst = blend_pixel_u16(s, *dst, blend);
+                                                } else if !skip_transparent {
+                                                    *dst = blend_pixel_u16(
+                                                        LinearRgba16::TRANSPARENT,
+                                                        *dst,
+                                                        blend,
+                                                    );
                                                 }
                                             }
                                         }
@@ -1510,7 +1799,7 @@ impl<'a> Context<'a> {
                                             |span| match span {
                                                 CoverageSpan::Solid { y, x0, x1 } => {
                                                     let mask = mesh_scratch.row_mask(y);
-                                                    if mask == 0 {
+                                                    if mask == 0 && skip_transparent {
                                                         return;
                                                     }
                                                     let dst_row = tile_buf.row_mut(y);
@@ -1523,26 +1812,43 @@ impl<'a> Context<'a> {
                                                         if (mask & (1u32 << px)) != 0 {
                                                             let s = mesh_scratch
                                                                 .resolve_pixel(px, y, mode);
-                                                            *dst = s.src_over(*dst);
+                                                            *dst = blend_pixel_u16(s, *dst, blend);
+                                                        } else if !skip_transparent {
+                                                            *dst = blend_pixel_u16(
+                                                                LinearRgba16::TRANSPARENT,
+                                                                *dst,
+                                                                blend,
+                                                            );
                                                         }
                                                     }
                                                 }
                                                 CoverageSpan::Fractional { y, x0, cov } => {
                                                     let mask = mesh_scratch.row_mask(y);
-                                                    if mask == 0 {
+                                                    if mask == 0 && skip_transparent {
                                                         return;
                                                     }
                                                     let dst_row = tile_buf.row_mut(y);
                                                     for (i, &c) in cov.iter().enumerate() {
                                                         let px = x0 + i;
-                                                        if c != 0 && (mask & (1u32 << px)) != 0 {
+                                                        if c == 0 {
+                                                            continue;
+                                                        }
+                                                        if (mask & (1u32 << px)) != 0 {
                                                             let s = mesh_scratch
                                                                 .resolve_pixel(px, y, mode);
-                                                            if s.a != 0 {
-                                                                dst_row[px] = s
-                                                                    .scale_coverage(c)
-                                                                    .src_over(dst_row[px]);
-                                                            }
+                                                            dst_row[px] = blend_pixel_cov_u16(
+                                                                s,
+                                                                dst_row[px],
+                                                                c,
+                                                                blend,
+                                                            );
+                                                        } else if !skip_transparent {
+                                                            dst_row[px] = blend_pixel_cov_u16(
+                                                                LinearRgba16::TRANSPARENT,
+                                                                dst_row[px],
+                                                                c,
+                                                                blend,
+                                                            );
                                                         }
                                                     }
                                                 }
@@ -1554,9 +1860,11 @@ impl<'a> Context<'a> {
                             }
                             DrawPaint16::Image(img_idx) => {
                                 let img = &self.draw_images[img_idx];
+                                let direct_write = blend == BlendMode::Src
+                                    || (img.is_opaque() && blend.overwrites_dst_when_src_opaque());
                                 match cmd.kind {
                                     TileCmdKind::Clear | TileCmdKind::SolidTile => {
-                                        if img.is_opaque() || cmd.kind == TileCmdKind::Clear {
+                                        if direct_write || cmd.kind == TileCmdKind::Clear {
                                             for py in 0..th {
                                                 img.eval_span_u16(
                                                     ox,
@@ -1567,9 +1875,10 @@ impl<'a> Context<'a> {
                                         } else {
                                             for py in 0..th {
                                                 img.eval_span_u16(ox, oy + py, &mut span_buf[..tw]);
-                                                blend_span_src_over_u16(
+                                                blend_span_mode_u16(
                                                     &mut self.tile_buf16.row_mut(py)[..tw],
                                                     &span_buf[..tw],
+                                                    blend,
                                                 );
                                             }
                                         }
@@ -1582,7 +1891,7 @@ impl<'a> Context<'a> {
                                             &self.arena,
                                             |span| match span {
                                                 CoverageSpan::Solid { y, x0, x1 } => {
-                                                    if img.is_opaque() {
+                                                    if direct_write {
                                                         img.eval_span_u16(
                                                             ox + x0,
                                                             oy + y,
@@ -1595,9 +1904,10 @@ impl<'a> Context<'a> {
                                                             oy + y,
                                                             &mut span_buf[..len],
                                                         );
-                                                        blend_span_src_over_u16(
+                                                        blend_span_mode_u16(
                                                             &mut tile_buf.row_mut(y)[x0..x1],
                                                             &span_buf[..len],
+                                                            blend,
                                                         );
                                                     }
                                                 }
@@ -1608,10 +1918,11 @@ impl<'a> Context<'a> {
                                                         oy + y,
                                                         &mut span_buf[..len],
                                                     );
-                                                    blend_cov_span_src_over_u16(
+                                                    blend_cov_span_mode_u16(
                                                         &mut tile_buf.row_mut(y)[x0..x0 + len],
                                                         cov,
                                                         &span_buf[..len],
+                                                        blend,
                                                     );
                                                 }
                                             },
@@ -1622,22 +1933,67 @@ impl<'a> Context<'a> {
                             }
                             DrawPaint16::ScenePattern(sp_idx) => {
                                 let sp = &self.draw_scene_patterns[sp_idx];
-                                if !sp.tile_has_content(tid) {
+                                let skip_transparent = blend.is_noop_when_src_transparent();
+                                let has_pat = if sp.tile_has_content(tid) {
+                                    let pat_scratch = self.pattern_scratch16.get_or_insert_with(
+                                        || Box::new(ScenePatternScratch16::new()),
+                                    );
+                                    sp.rasterize_tile_u16(tx, ty, tw, th, pat_scratch)
+                                } else {
+                                    false
+                                };
+                                if !has_pat {
+                                    if skip_transparent {
+                                        continue;
+                                    }
+                                    match cmd.kind {
+                                        TileCmdKind::Clear | TileCmdKind::SolidTile => {
+                                            fill_solid_tile_blend_u16(
+                                                &mut self.tile_buf16,
+                                                tw,
+                                                th,
+                                                LinearRgba16::TRANSPARENT,
+                                                blend,
+                                            );
+                                        }
+                                        TileCmdKind::PathFill => {
+                                            let params = TileFillParams::from_cmd(cmd, tw, th);
+                                            let tile_buf = &mut self.tile_buf16;
+                                            self.scratch.rasterize_tile_spans(
+                                                params,
+                                                &self.arena,
+                                                |span| match span {
+                                                    CoverageSpan::Solid { y, x0, x1 } => {
+                                                        fill_solid_span_blend_u16(
+                                                            &mut tile_buf.row_mut(y)[x0..x1],
+                                                            LinearRgba16::TRANSPARENT,
+                                                            blend,
+                                                        );
+                                                    }
+                                                    CoverageSpan::Fractional { y, x0, cov } => {
+                                                        fill_cov_span_blend_u16(
+                                                            &mut tile_buf.row_mut(y)
+                                                                [x0..x0 + cov.len()],
+                                                            cov,
+                                                            LinearRgba16::TRANSPARENT,
+                                                            blend,
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        }
+                                        _ => {}
+                                    }
                                     continue;
                                 }
-                                let pat_scratch = self
-                                    .pattern_scratch16
-                                    .get_or_insert_with(|| Box::new(ScenePatternScratch16::new()));
-                                if !sp.rasterize_tile_u16(tx, ty, tw, th, pat_scratch) {
-                                    continue;
-                                }
-                                let pat_buf = pat_scratch.pat_buf();
+                                let pat_buf = self.pattern_scratch16.as_ref().unwrap().pat_buf();
                                 match cmd.kind {
                                     TileCmdKind::Clear | TileCmdKind::SolidTile => {
                                         for py in 0..th {
-                                            blend_span_src_over_u16(
+                                            blend_span_mode_u16(
                                                 &mut self.tile_buf16.row_mut(py)[..tw],
                                                 &pat_buf.row(py)[..tw],
+                                                blend,
                                             );
                                         }
                                     }
@@ -1649,17 +2005,19 @@ impl<'a> Context<'a> {
                                             &self.arena,
                                             |span| match span {
                                                 CoverageSpan::Solid { y, x0, x1 } => {
-                                                    blend_span_src_over_u16(
+                                                    blend_span_mode_u16(
                                                         &mut tile_buf.row_mut(y)[x0..x1],
                                                         &pat_buf.row(y)[x0..x1],
+                                                        blend,
                                                     );
                                                 }
                                                 CoverageSpan::Fractional { y, x0, cov } => {
                                                     let len = cov.len();
-                                                    blend_cov_span_src_over_u16(
+                                                    blend_cov_span_mode_u16(
                                                         &mut tile_buf.row_mut(y)[x0..x0 + len],
                                                         cov,
                                                         &pat_buf.row(y)[x0..x0 + len],
+                                                        blend,
                                                     );
                                                 }
                                             },
