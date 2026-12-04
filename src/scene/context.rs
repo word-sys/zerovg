@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::error::{Result, ZvgError};
@@ -14,6 +15,7 @@ use crate::math::dither::DitherMode;
 use crate::math::float::clamp_finite_f32;
 use crate::paint::Paint;
 use crate::paint::gradient::PreparedGradient;
+use crate::paint::mesh::{MeshTileScratch16, MeshTileScratchF32, PreparedMesh};
 use crate::raster::simd::{
     TileBuffer16, TileBufferF32, blend_cov_span_src_over_f32, blend_cov_span_src_over_u16,
     blend_span_src_over_f32, blend_span_src_over_u16, fill_cov_span_src_over_f32,
@@ -68,12 +70,14 @@ impl Default for ContextState {
 enum DrawPaint16 {
     Solid(LinearRgba16),
     Gradient(usize),
+    Mesh(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
 enum DrawPaintF32 {
     Solid(LinearRgbaF32),
     Gradient(usize),
+    Mesh(usize),
 }
 
 pub struct Context<'a> {
@@ -89,9 +93,12 @@ pub struct Context<'a> {
     scratch: TileRasterScratch,
     tile_buf16: TileBuffer16,
     tile_buf_f32: TileBufferF32,
+    mesh_scratch16: Option<Box<MeshTileScratch16>>,
+    mesh_scratch_f32: Option<Box<MeshTileScratchF32>>,
     draw_paints16: Vec<DrawPaint16>,
     draw_paints_f32: Vec<DrawPaintF32>,
     draw_gradients: Vec<PreparedGradient>,
+    draw_meshes: Vec<PreparedMesh>,
     pending_clear: Option<Color>,
     use_f32: bool,
 }
@@ -120,9 +127,12 @@ impl<'a> Context<'a> {
             scratch: TileRasterScratch::new(),
             tile_buf16: TileBuffer16::new(),
             tile_buf_f32: TileBufferF32::new(),
+            mesh_scratch16: None,
+            mesh_scratch_f32: None,
             draw_paints16: Vec::new(),
             draw_paints_f32: Vec::new(),
             draw_gradients: Vec::new(),
+            draw_meshes: Vec::new(),
             pending_clear: None,
             use_f32,
         }
@@ -397,6 +407,7 @@ impl<'a> Context<'a> {
         self.draw_paints16.clear();
         self.draw_paints_f32.clear();
         self.draw_gradients.clear();
+        self.draw_meshes.clear();
         self.pending_clear = Some(color);
     }
 
@@ -626,18 +637,29 @@ impl<'a> Context<'a> {
         else {
             return;
         };
-        let flags = if is_opaque { TILE_FLAG_OPAQUE } else { 0 };
-        self.binner.push_cmd_to_all_tiles(
-            TileCmd {
-                kind: TileCmdKind::SolidTile,
-                flags,
-                aux: 0,
-                cmd_index,
-                head_chunk: NO_CHUNK,
-                backdrop: 1,
-            },
-            &mut self.arena,
-        );
+        let mut flags = if is_opaque { TILE_FLAG_OPAQUE } else { 0 };
+        if self.state.antialias == AntialiasMode::None {
+            flags |= TILE_FLAG_CRISP_EDGES;
+        }
+        let cmd = TileCmd {
+            kind: TileCmdKind::SolidTile,
+            flags,
+            aux: 0,
+            cmd_index,
+            head_chunk: NO_CHUNK,
+            backdrop: 1,
+        };
+        if matches!(paint, Paint::MeshGradient(_)) {
+            let mesh = &self.draw_meshes[self.draw_meshes.len() - 1];
+            let count = mesh.tile_count().min(self.binner.tile_count());
+            for tid in 0..count {
+                if mesh.tile_has_tris(tid) {
+                    self.binner.push_tile_cmd(tid, cmd, &mut self.arena);
+                }
+            }
+        } else {
+            self.binner.push_cmd_to_all_tiles(cmd, &mut self.arena);
+        }
     }
 
     pub fn path_extents(&self) -> Rect {
@@ -736,6 +758,13 @@ impl<'a> Context<'a> {
                 let prep = PreparedGradient::prepare_conic(g, ctm, alpha_scale, self.use_f32)?;
                 Some(self.push_prepared_gradient(prep))
             }
+            Paint::MeshGradient(m) => {
+                let w = self.surface.width();
+                let h = self.surface.height();
+                let prep =
+                    PreparedMesh::prepare(m, ctm, alpha_scale, w, h, self.state.tolerance)?;
+                Some(self.push_prepared_mesh(prep))
+            }
         }
     }
 
@@ -753,6 +782,21 @@ impl<'a> Context<'a> {
             idx
         };
         (cmd_idx, is_opaque)
+    }
+
+    fn push_prepared_mesh(&mut self, prep: PreparedMesh) -> (u32, bool) {
+        let mesh_idx = self.draw_meshes.len();
+        self.draw_meshes.push(prep);
+        let cmd_idx = if self.use_f32 {
+            let idx = self.draw_paints_f32.len() as u32;
+            self.draw_paints_f32.push(DrawPaintF32::Mesh(mesh_idx));
+            idx
+        } else {
+            let idx = self.draw_paints16.len() as u32;
+            self.draw_paints16.push(DrawPaint16::Mesh(mesh_idx));
+            idx
+        };
+        (cmd_idx, false)
     }
 
     fn fill_internal(
@@ -997,6 +1041,95 @@ impl<'a> Context<'a> {
                                     _ => {}
                                 }
                             }
+                            DrawPaintF32::Mesh(mesh_idx) => {
+                                let mesh = &self.draw_meshes[mesh_idx];
+                                if !mesh.tile_has_tris(tid) {
+                                    continue;
+                                }
+                                let mode = if (cmd.flags & TILE_FLAG_CRISP_EDGES) != 0 {
+                                    AntialiasMode::None
+                                } else {
+                                    AntialiasMode::Analytic
+                                };
+                                let mesh_scratch = self
+                                    .mesh_scratch_f32
+                                    .get_or_insert_with(|| Box::new(MeshTileScratchF32::new()));
+                                mesh.rasterize_tile_f32(tx, ty, tw, th, mode, mesh_scratch);
+                                if mesh_scratch.is_empty() {
+                                    continue;
+                                }
+                                match cmd.kind {
+                                    TileCmdKind::Clear | TileCmdKind::SolidTile => {
+                                        for py in 0..th {
+                                            let mask = mesh_scratch.row_mask(py);
+                                            if mask == 0 {
+                                                continue;
+                                            }
+                                            let dst_row = &mut self.tile_buf_f32.row_mut(py)[..tw];
+                                            for (px, dst) in dst_row.iter_mut().enumerate() {
+                                                if (mask & (1u32 << px)) != 0 {
+                                                    let s =
+                                                        mesh_scratch.resolve_pixel(px, py, mode);
+                                                    *dst = s.src_over(*dst);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TileCmdKind::PathFill => {
+                                        const INV65535: f32 = 1.0 / 65535.0;
+                                        let params = TileFillParams::from_cmd(cmd, tw, th);
+                                        let tile_buf = &mut self.tile_buf_f32;
+                                        self.scratch.rasterize_tile_spans(
+                                            params,
+                                            &self.arena,
+                                            |span| match span {
+                                                CoverageSpan::Solid { y, x0, x1 } => {
+                                                    let mask = mesh_scratch.row_mask(y);
+                                                    if mask == 0 {
+                                                        return;
+                                                    }
+                                                    let dst_row = tile_buf.row_mut(y);
+                                                    for (px, dst) in dst_row
+                                                        .iter_mut()
+                                                        .enumerate()
+                                                        .take(x1)
+                                                        .skip(x0)
+                                                    {
+                                                        if (mask & (1u32 << px)) != 0 {
+                                                            let s = mesh_scratch
+                                                                .resolve_pixel(px, y, mode);
+                                                            *dst = s.src_over(*dst);
+                                                        }
+                                                    }
+                                                }
+                                                CoverageSpan::Fractional { y, x0, cov } => {
+                                                    let mask = mesh_scratch.row_mask(y);
+                                                    if mask == 0 {
+                                                        return;
+                                                    }
+                                                    let dst_row = tile_buf.row_mut(y);
+                                                    for (i, &c) in cov.iter().enumerate() {
+                                                        let px = x0 + i;
+                                                        if c != 0 && (mask & (1u32 << px)) != 0 {
+                                                            let s = mesh_scratch
+                                                                .resolve_pixel(px, y, mode);
+                                                            let cf = (c as f32) * INV65535;
+                                                            let sc = LinearRgbaF32::new(
+                                                                s.r * cf,
+                                                                s.g * cf,
+                                                                s.b * cf,
+                                                                s.a * cf,
+                                                            );
+                                                            dst_row[px] = sc.src_over(dst_row[px]);
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     store_tile_f32(&self.tile_buf_f32, &mut self.surface, tx, ty, dither);
@@ -1142,6 +1275,91 @@ impl<'a> Context<'a> {
                                     _ => {}
                                 }
                             }
+                            DrawPaint16::Mesh(mesh_idx) => {
+                                let mesh = &self.draw_meshes[mesh_idx];
+                                if !mesh.tile_has_tris(tid) {
+                                    continue;
+                                }
+                                let mode = if (cmd.flags & TILE_FLAG_CRISP_EDGES) != 0 {
+                                    AntialiasMode::None
+                                } else {
+                                    AntialiasMode::Analytic
+                                };
+                                let mesh_scratch = self
+                                    .mesh_scratch16
+                                    .get_or_insert_with(|| Box::new(MeshTileScratch16::new()));
+                                mesh.rasterize_tile_u16(tx, ty, tw, th, mode, mesh_scratch);
+                                if mesh_scratch.is_empty() {
+                                    continue;
+                                }
+                                match cmd.kind {
+                                    TileCmdKind::Clear | TileCmdKind::SolidTile => {
+                                        for py in 0..th {
+                                            let mask = mesh_scratch.row_mask(py);
+                                            if mask == 0 {
+                                                continue;
+                                            }
+                                            let dst_row = &mut self.tile_buf16.row_mut(py)[..tw];
+                                            for (px, dst) in dst_row.iter_mut().enumerate() {
+                                                if (mask & (1u32 << px)) != 0 {
+                                                    let s =
+                                                        mesh_scratch.resolve_pixel(px, py, mode);
+                                                    *dst = s.src_over(*dst);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    TileCmdKind::PathFill => {
+                                        let params = TileFillParams::from_cmd(cmd, tw, th);
+                                        let tile_buf = &mut self.tile_buf16;
+                                        self.scratch.rasterize_tile_spans(
+                                            params,
+                                            &self.arena,
+                                            |span| match span {
+                                                CoverageSpan::Solid { y, x0, x1 } => {
+                                                    let mask = mesh_scratch.row_mask(y);
+                                                    if mask == 0 {
+                                                        return;
+                                                    }
+                                                    let dst_row = tile_buf.row_mut(y);
+                                                    for (px, dst) in dst_row
+                                                        .iter_mut()
+                                                        .enumerate()
+                                                        .take(x1)
+                                                        .skip(x0)
+                                                    {
+                                                        if (mask & (1u32 << px)) != 0 {
+                                                            let s = mesh_scratch
+                                                                .resolve_pixel(px, y, mode);
+                                                            *dst = s.src_over(*dst);
+                                                        }
+                                                    }
+                                                }
+                                                CoverageSpan::Fractional { y, x0, cov } => {
+                                                    let mask = mesh_scratch.row_mask(y);
+                                                    if mask == 0 {
+                                                        return;
+                                                    }
+                                                    let dst_row = tile_buf.row_mut(y);
+                                                    for (i, &c) in cov.iter().enumerate() {
+                                                        let px = x0 + i;
+                                                        if c != 0 && (mask & (1u32 << px)) != 0 {
+                                                            let s = mesh_scratch
+                                                                .resolve_pixel(px, y, mode);
+                                                            if s.a != 0 {
+                                                                dst_row[px] = s
+                                                                    .scale_coverage(c)
+                                                                    .src_over(dst_row[px]);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
                     store_tile_u16(&self.tile_buf16, &mut self.surface, tx, ty, dither);
@@ -1153,6 +1371,7 @@ impl<'a> Context<'a> {
         self.draw_paints16.clear();
         self.draw_paints_f32.clear();
         self.draw_gradients.clear();
+        self.draw_meshes.clear();
         self.arena.reset();
         self.binner.reset(w, h);
     }

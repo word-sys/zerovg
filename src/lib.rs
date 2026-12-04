@@ -26,7 +26,8 @@ pub use math::{
     Point, Rect, Vec2,
 };
 pub use paint::{
-    ColorStop, ConicGradient, InterpolationSpace, LinearGradient, Paint, RadialGradient, SpreadMode,
+    ColorStop, ConicGradient, InterpolationSpace, LinearGradient, MeshGradient, MeshPatch,
+    MeshPatchBuilder, Paint, RadialGradient, SpreadMode,
 };
 pub use raster::AntialiasMode;
 pub use scene::Context;

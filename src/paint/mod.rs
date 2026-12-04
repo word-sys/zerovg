@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod gradient;
+pub mod mesh;
 
 use crate::math::color::Color;
 
@@ -8,6 +9,7 @@ pub use gradient::{
     ColorStop, ConicGradient, GRADIENT_RAMP_LEN, GradientRamp, InterpolationSpace, LinearGradient,
     RadialGradient, SpreadMode,
 };
+pub use mesh::{MAX_MESH_SUBDIVS, MeshGradient, MeshPatch, MeshPatchBuilder};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Paint {
@@ -15,6 +17,7 @@ pub enum Paint {
     LinearGradient(LinearGradient),
     RadialGradient(RadialGradient),
     ConicGradient(ConicGradient),
+    MeshGradient(MeshGradient),
 }
 
 impl Default for Paint {
@@ -30,6 +33,7 @@ impl Paint {
             Self::LinearGradient(g) => g.bake(),
             Self::RadialGradient(g) => g.bake(),
             Self::ConicGradient(g) => g.bake(),
+            Self::MeshGradient(_) => {}
         }
     }
 }
@@ -59,5 +63,12 @@ impl From<ConicGradient> for Paint {
     #[inline]
     fn from(grad: ConicGradient) -> Self {
         Self::ConicGradient(grad)
+    }
+}
+
+impl From<MeshGradient> for Paint {
+    #[inline]
+    fn from(mesh: MeshGradient) -> Self {
+        Self::MeshGradient(mesh)
     }
 }
