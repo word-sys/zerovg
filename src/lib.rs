@@ -31,6 +31,8 @@ pub use paint::{
     PatternOp, PatternScene, RadialGradient, ScenePattern, SpreadMode,
 };
 pub use raster::{AntialiasMode, LayerParams, MaskMode};
+#[cfg(feature = "filters")]
+pub use raster::{BlurMethod, ColorMatrix, FilterEdgeMode, ImageFilter};
 pub use scene::Context;
 pub use surface::{PixelFormat, Surface, SurfaceMut, SurfaceRef};
 

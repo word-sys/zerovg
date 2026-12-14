@@ -34,6 +34,8 @@ use crate::raster::clip::{
     composite_pixel_u16, composite_solid_span_clipped_f32, composite_solid_span_clipped_u16,
     composite_src_span_clipped_f32, composite_src_span_clipped_u16,
 };
+#[cfg(feature = "filters")]
+use crate::raster::filter::{FilterEdgeMode, apply_filter_surface};
 use crate::raster::simd::{
     TileBuffer16, TileBufferF32, load_tile_f32, load_tile_u16, store_tile_f32, store_tile_u16,
     surface_uses_f32_pipeline,
@@ -114,11 +116,24 @@ struct LayerEntry {
     pop_extra_clip: bool,
 }
 
+#[cfg(feature = "filters")]
+#[derive(Debug, Clone, Copy)]
+struct FilteredLayerMeta {
+    params: LayerParams,
+    saved_clip_depth: usize,
+    saved_scissor: IRect,
+    pre_clip_depth: usize,
+    pre_clip_scissor: IRect,
+    pop_extra_clip: bool,
+}
+
 struct GroupFrame {
     surface: Surface,
     saved_clips: Vec<RecordedClip>,
     saved_layer_entries: Vec<LayerEntry>,
     saved_layer_depth: usize,
+    #[cfg(feature = "filters")]
+    filtered_layer: Option<FilteredLayerMeta>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -128,6 +143,8 @@ enum DrawPaint16 {
     Mesh(usize),
     Image(usize),
     ScenePattern(usize),
+    #[cfg_attr(not(feature = "filters"), allow(dead_code))]
+    LayerSurface(usize, u16),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -137,6 +154,8 @@ enum DrawPaintF32 {
     Mesh(usize),
     Image(usize),
     ScenePattern(usize),
+    #[cfg_attr(not(feature = "filters"), allow(dead_code))]
+    LayerSurface(usize, f32),
 }
 
 pub struct Context<'a> {
@@ -167,6 +186,7 @@ pub struct Context<'a> {
     draw_meshes: Vec<PreparedMesh>,
     draw_images: Vec<PreparedImagePattern>,
     draw_scene_patterns: Vec<PreparedScenePattern>,
+    draw_surfaces: Vec<Surface>,
     draw_scissors: Vec<IRect>,
     draw_layers: Vec<LayerSpec>,
     active_clips: Vec<RecordedClip>,
@@ -221,6 +241,7 @@ impl<'a> Context<'a> {
             draw_meshes: Vec::new(),
             draw_images: Vec::new(),
             draw_scene_patterns: Vec::new(),
+            draw_surfaces: Vec::new(),
             draw_scissors: Vec::new(),
             draw_layers: Vec::new(),
             active_clips: Vec::new(),
@@ -539,6 +560,7 @@ impl<'a> Context<'a> {
         self.draw_meshes.clear();
         self.draw_images.clear();
         self.draw_scene_patterns.clear();
+        self.draw_surfaces.clear();
         self.draw_scissors.clear();
         self.draw_layers.clear();
         self.layer_entries.clear();
@@ -893,6 +915,18 @@ impl<'a> Context<'a> {
         pre_clip_scissor: IRect,
         pop_extra_clip: bool,
     ) {
+        #[cfg(feature = "filters")]
+        if self.layer_depth == 0
+            && params.filter.is_some_and(|f| f.needs_halo())
+            && self.push_filtered_layer_surface(
+                params,
+                pre_clip_depth,
+                pre_clip_scissor,
+                pop_extra_clip,
+            )
+        {
+            return;
+        }
         let idx = self.draw_layers.len() as u32;
         self.draw_layers.push(LayerSpec {
             params,
@@ -919,8 +953,93 @@ impl<'a> Context<'a> {
         self.layer_depth += 1;
     }
 
+    #[cfg(feature = "filters")]
+    fn push_filtered_layer_surface(
+        &mut self,
+        params: LayerParams,
+        pre_clip_depth: usize,
+        pre_clip_scissor: IRect,
+        pop_extra_clip: bool,
+    ) -> bool {
+        self.flush_internal(false);
+        let w = self.surface.width();
+        let h = self.surface.height();
+        let fmt = if self.use_f32 {
+            PixelFormat::RgbaF32Linear
+        } else {
+            PixelFormat::Rgba16Linear
+        };
+        let Ok(mut layer_surf) = Surface::try_new(w, h, fmt, ColorSpace::LinearSrgb) else {
+            return false;
+        };
+        if !params.isolated {
+            let tiles_x = w.div_ceil(TILE_SIZE as u32) as usize;
+            let tiles_y = h.div_ceil(TILE_SIZE as u32) as usize;
+            if self.use_f32 {
+                let mut tile = TileBufferF32::new();
+                for ty in 0..tiles_y {
+                    for tx in 0..tiles_x {
+                        let src_ref = self
+                            .group_stack
+                            .last()
+                            .map(|f| f.surface.as_ref())
+                            .unwrap_or_else(|| self.surface.as_ref());
+                        load_tile_f32(src_ref, tx, ty, &mut tile);
+                        let mut dst_mut = layer_surf.as_mut();
+                        store_tile_f32(&tile, &mut dst_mut, tx, ty, DitherMode::None);
+                    }
+                }
+            } else {
+                let mut tile = TileBuffer16::new();
+                for ty in 0..tiles_y {
+                    for tx in 0..tiles_x {
+                        let src_ref = self
+                            .group_stack
+                            .last()
+                            .map(|f| f.surface.as_ref())
+                            .unwrap_or_else(|| self.surface.as_ref());
+                        load_tile_u16(src_ref, tx, ty, &mut tile);
+                        let mut dst_mut = layer_surf.as_mut();
+                        store_tile_u16(&tile, &mut dst_mut, tx, ty, DitherMode::None);
+                    }
+                }
+            }
+        }
+        let saved_clips = core::mem::take(&mut self.active_clips);
+        let saved_layer_entries = core::mem::take(&mut self.layer_entries);
+        let saved_layer_depth = self.layer_depth;
+        let saved_clip_depth = self.state.clip_depth;
+        let saved_scissor = self.state.scissor;
+        self.layer_depth = 0;
+        self.state.clip_depth = 0;
+        self.state.scissor = self.viewport_irect();
+        self.group_stack.push(GroupFrame {
+            surface: layer_surf,
+            saved_clips,
+            saved_layer_entries,
+            saved_layer_depth,
+            filtered_layer: Some(FilteredLayerMeta {
+                params,
+                saved_clip_depth,
+                saved_scissor,
+                pre_clip_depth,
+                pre_clip_scissor,
+                pop_extra_clip,
+            }),
+        });
+        true
+    }
+
     pub fn pop_layer(&mut self) {
         if self.layer_depth == 0 {
+            #[cfg(feature = "filters")]
+            if self
+                .group_stack
+                .last()
+                .is_some_and(|g| g.filtered_layer.is_some())
+            {
+                self.pop_filtered_layer_surface();
+            }
             return;
         }
         let entry = self.layer_entries.pop().unwrap();
@@ -942,6 +1061,60 @@ impl<'a> Context<'a> {
         if entry.pop_extra_clip {
             self.pop_clips_to(entry.pre_clip_depth);
             self.state.scissor = entry.pre_clip_scissor;
+        }
+    }
+
+    #[cfg(feature = "filters")]
+    fn pop_filtered_layer_surface(&mut self) {
+        self.flush_internal(false);
+        let mut frame = self.group_stack.pop().unwrap();
+        let fl = frame.filtered_layer.unwrap();
+        if let Some(filter) = fl.params.filter {
+            apply_filter_surface(&mut frame.surface, filter, FilterEdgeMode::Transparent);
+        }
+        self.active_clips = frame.saved_clips;
+        self.layer_entries = frame.saved_layer_entries;
+        self.layer_depth = frame.saved_layer_depth;
+        self.state.clip_depth = fl.saved_clip_depth;
+        self.state.scissor = fl.saved_scissor;
+        if !self.active_clips.is_empty() {
+            let clips = self.active_clips.clone();
+            for clip in &clips {
+                self.emit_recorded_clip(clip);
+            }
+        }
+        let opacity = clamp_finite_f32(fl.params.opacity, 0.0, 1.0);
+        let blend = fl.params.blend_mode;
+        if opacity > 0.0 && !blend.is_dst_noop() {
+            let surf_idx = self.draw_surfaces.len();
+            self.draw_surfaces.push(frame.surface);
+            let cmd_index = if self.use_f32 {
+                let idx = self.draw_paints_f32.len() as u32;
+                self.draw_paints_f32
+                    .push((DrawPaintF32::LayerSurface(surf_idx, opacity), blend));
+                idx
+            } else {
+                let op16 = round_ties_even_f32(opacity * 65535.0) as u16;
+                let idx = self.draw_paints16.len() as u32;
+                self.draw_paints16
+                    .push((DrawPaint16::LayerSurface(surf_idx, op16), blend));
+                idx
+            };
+            self.binner.push_cmd_to_all_tiles(
+                TileCmd {
+                    kind: TileCmdKind::SolidTile,
+                    flags: 0,
+                    aux: 0,
+                    cmd_index,
+                    head_chunk: NO_CHUNK,
+                    backdrop: 1,
+                },
+                &mut self.arena,
+            );
+        }
+        if fl.pop_extra_clip {
+            self.pop_clips_to(fl.pre_clip_depth);
+            self.state.scissor = fl.pre_clip_scissor;
         }
     }
 
@@ -972,12 +1145,21 @@ impl<'a> Context<'a> {
             saved_clips,
             saved_layer_entries,
             saved_layer_depth,
+            #[cfg(feature = "filters")]
+            filtered_layer: None,
         });
         Ok(())
     }
 
     pub fn pop_group(&mut self) -> Result<ImagePattern> {
-        if self.group_stack.is_empty() {
+        #[cfg(feature = "filters")]
+        let is_group = self
+            .group_stack
+            .last()
+            .is_some_and(|g| g.filtered_layer.is_none());
+        #[cfg(not(feature = "filters"))]
+        let is_group = !self.group_stack.is_empty();
+        if !is_group {
             return Err(ZvgError::InvalidArgument("pop_group called without matching push_group"));
         }
         self.flush_internal(false);
@@ -1777,6 +1959,7 @@ impl<'a> Context<'a> {
                                             &self.draw_meshes,
                                             &self.draw_images,
                                             &self.draw_scene_patterns,
+                                            &self.draw_surfaces,
                                             &mut self.mesh_scratch_f32,
                                             &mut self.pattern_scratch_f32,
                                             mask_buf,
@@ -1877,6 +2060,7 @@ impl<'a> Context<'a> {
                                     &self.draw_meshes,
                                     &self.draw_images,
                                     &self.draw_scene_patterns,
+                                    &self.draw_surfaces,
                                     &mut self.mesh_scratch_f32,
                                     &mut self.pattern_scratch_f32,
                                     &mut span_buf,
@@ -1995,6 +2179,7 @@ impl<'a> Context<'a> {
                                             &self.draw_meshes,
                                             &self.draw_images,
                                             &self.draw_scene_patterns,
+                                            &self.draw_surfaces,
                                             &mut self.mesh_scratch16,
                                             &mut self.pattern_scratch16,
                                             mask_buf,
@@ -2095,6 +2280,7 @@ impl<'a> Context<'a> {
                                     &self.draw_meshes,
                                     &self.draw_images,
                                     &self.draw_scene_patterns,
+                                    &self.draw_surfaces,
                                     &mut self.mesh_scratch16,
                                     &mut self.pattern_scratch16,
                                     &mut span_buf,
@@ -2138,6 +2324,7 @@ impl<'a> Context<'a> {
         self.draw_meshes.clear();
         self.draw_images.clear();
         self.draw_scene_patterns.clear();
+        self.draw_surfaces.clear();
         self.draw_scissors.clear();
         self.draw_layers.clear();
         self.arena.reset();
@@ -2173,6 +2360,54 @@ struct TileGeom {
     tid: usize,
 }
 
+#[inline]
+fn eval_surface_span_f32(surf: &Surface, opacity: f32, x: usize, y: usize, out: &mut [LinearRgbaF32]) {
+    let Some(row) = surf.row(y as u32) else {
+        out.fill(LinearRgbaF32::TRANSPARENT);
+        return;
+    };
+    let start = x * 16;
+    for (i, dst) in out.iter_mut().enumerate() {
+        let off = start + i * 16;
+        if off + 16 > row.len() {
+            *dst = LinearRgbaF32::TRANSPARENT;
+            continue;
+        }
+        let r = f32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+        let g = f32::from_le_bytes([row[off + 4], row[off + 5], row[off + 6], row[off + 7]]);
+        let b = f32::from_le_bytes([row[off + 8], row[off + 9], row[off + 10], row[off + 11]]);
+        let a = f32::from_le_bytes([row[off + 12], row[off + 13], row[off + 14], row[off + 15]]);
+        *dst = if opacity >= 1.0 {
+            LinearRgbaF32::new(r, g, b, a)
+        } else {
+            LinearRgbaF32::new(r * opacity, g * opacity, b * opacity, a * opacity)
+        };
+    }
+}
+
+#[inline]
+fn eval_surface_span_u16(surf: &Surface, opacity16: u16, x: usize, y: usize, out: &mut [LinearRgba16]) {
+    let Some(row) = surf.row(y as u32) else {
+        out.fill(LinearRgba16::TRANSPARENT);
+        return;
+    };
+    let start = x * 8;
+    for (i, dst) in out.iter_mut().enumerate() {
+        let off = start + i * 8;
+        if off + 8 > row.len() {
+            *dst = LinearRgba16::TRANSPARENT;
+            continue;
+        }
+        let px = LinearRgba16::new(
+            u16::from_le_bytes([row[off], row[off + 1]]),
+            u16::from_le_bytes([row[off + 2], row[off + 3]]),
+            u16::from_le_bytes([row[off + 4], row[off + 5]]),
+            u16::from_le_bytes([row[off + 6], row[off + 7]]),
+        );
+        *dst = px.scale_coverage(opacity16);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_paint_tile_f32(
     paint_kind: DrawPaintF32,
@@ -2182,6 +2417,7 @@ fn eval_paint_tile_f32(
     draw_meshes: &[PreparedMesh],
     draw_images: &[PreparedImagePattern],
     draw_scene_patterns: &[PreparedScenePattern],
+    draw_surfaces: &[Surface],
     mesh_scratch_slot: &mut Option<Box<MeshTileScratchF32>>,
     pattern_scratch_slot: &mut Option<Box<ScenePatternScratchF32>>,
     out: &mut TileBufferF32,
@@ -2245,6 +2481,12 @@ fn eval_paint_tile_f32(
                 out.clear_rect(tg.tw, tg.th, LinearRgbaF32::TRANSPARENT);
             }
         }
+        DrawPaintF32::LayerSurface(surf_idx, opacity) => {
+            let surf = &draw_surfaces[surf_idx];
+            for py in 0..tg.th {
+                eval_surface_span_f32(surf, opacity, tg.ox, tg.oy + py, &mut out.row_mut(py)[..tg.tw]);
+            }
+        }
     }
 }
 
@@ -2257,6 +2499,7 @@ fn eval_paint_tile_u16(
     draw_meshes: &[PreparedMesh],
     draw_images: &[PreparedImagePattern],
     draw_scene_patterns: &[PreparedScenePattern],
+    draw_surfaces: &[Surface],
     mesh_scratch_slot: &mut Option<Box<MeshTileScratch16>>,
     pattern_scratch_slot: &mut Option<Box<ScenePatternScratch16>>,
     out: &mut TileBuffer16,
@@ -2318,6 +2561,12 @@ fn eval_paint_tile_u16(
                 }
             } else {
                 out.clear_rect(tg.tw, tg.th, LinearRgba16::TRANSPARENT);
+            }
+        }
+        DrawPaint16::LayerSurface(surf_idx, op16) => {
+            let surf = &draw_surfaces[surf_idx];
+            for py in 0..tg.th {
+                eval_surface_span_u16(surf, op16, tg.ox, tg.oy + py, &mut out.row_mut(py)[..tg.tw]);
             }
         }
     }
@@ -2877,6 +3126,7 @@ fn exec_draw_cmd_f32(
     draw_meshes: &[PreparedMesh],
     draw_images: &[PreparedImagePattern],
     draw_scene_patterns: &[PreparedScenePattern],
+    draw_surfaces: &[Surface],
     mesh_scratch_slot: &mut Option<Box<MeshTileScratchF32>>,
     pattern_scratch_slot: &mut Option<Box<ScenePatternScratchF32>>,
     span_buf: &mut [LinearRgbaF32; TILE_SIZE],
@@ -3348,6 +3598,29 @@ fn exec_draw_cmd_f32(
                 _ => {}
             }
         }
+        DrawPaintF32::LayerSurface(surf_idx, opacity) => {
+            let surf = &draw_surfaces[surf_idx];
+            let direct_write = blend == BlendMode::Src;
+            exec_span_paint_f32(
+                cmd,
+                direct_write,
+                blend,
+                tg,
+                arena,
+                fast_unclipped,
+                lx0,
+                ly0,
+                lx1,
+                ly1,
+                clip_mask,
+                knockout,
+                dst_buf,
+                backdrop_opt,
+                scratch,
+                span_buf,
+                |x, y, out| eval_surface_span_f32(surf, opacity, x, y, out),
+            );
+        }
     }
 }
 
@@ -3367,6 +3640,7 @@ fn exec_draw_cmd_u16(
     draw_meshes: &[PreparedMesh],
     draw_images: &[PreparedImagePattern],
     draw_scene_patterns: &[PreparedScenePattern],
+    draw_surfaces: &[Surface],
     mesh_scratch_slot: &mut Option<Box<MeshTileScratch16>>,
     pattern_scratch_slot: &mut Option<Box<ScenePatternScratch16>>,
     span_buf: &mut [LinearRgba16; TILE_SIZE],
@@ -3837,6 +4111,29 @@ fn exec_draw_cmd_u16(
                 }
                 _ => {}
             }
+        }
+        DrawPaint16::LayerSurface(surf_idx, op16) => {
+            let surf = &draw_surfaces[surf_idx];
+            let direct_write = blend == BlendMode::Src;
+            exec_span_paint_u16(
+                cmd,
+                direct_write,
+                blend,
+                tg,
+                arena,
+                fast_unclipped,
+                lx0,
+                ly0,
+                lx1,
+                ly1,
+                clip_mask,
+                knockout,
+                dst_buf,
+                backdrop_opt,
+                scratch,
+                span_buf,
+                |x, y, out| eval_surface_span_u16(surf, op16, x, y, out),
+            );
         }
     }
 }

@@ -32,6 +32,8 @@ pub struct LayerParams {
     pub opacity: f32,
     pub isolated: bool,
     pub knockout: bool,
+    #[cfg(feature = "filters")]
+    pub filter: Option<crate::raster::filter::ImageFilter>,
 }
 
 impl Default for LayerParams {
@@ -42,6 +44,8 @@ impl Default for LayerParams {
             opacity: 1.0,
             isolated: true,
             knockout: false,
+            #[cfg(feature = "filters")]
+            filter: None,
         }
     }
 }
@@ -54,6 +58,8 @@ impl LayerParams {
             opacity: clamp_finite_f32(opacity, 0.0, 1.0),
             isolated: true,
             knockout: false,
+            #[cfg(feature = "filters")]
+            filter: None,
         }
     }
 
@@ -64,6 +70,8 @@ impl LayerParams {
             opacity: clamp_finite_f32(opacity, 0.0, 1.0),
             isolated: true,
             knockout: true,
+            #[cfg(feature = "filters")]
+            filter: None,
         }
     }
 
@@ -74,7 +82,16 @@ impl LayerParams {
             opacity: clamp_finite_f32(opacity, 0.0, 1.0),
             isolated: false,
             knockout,
+            #[cfg(feature = "filters")]
+            filter: None,
         }
+    }
+
+    #[cfg(feature = "filters")]
+    #[inline]
+    pub fn with_filter(mut self, filter: crate::raster::filter::ImageFilter) -> Self {
+        self.filter = Some(filter);
+        self
     }
 }
 
@@ -545,6 +562,11 @@ impl TileLayerStack16 {
             return;
         }
 
+        #[cfg(feature = "filters")]
+        if let Some(crate::raster::filter::ImageFilter::ColorMatrix(cm)) = frame.spec.params.filter {
+            cm.apply_tile_u16(&mut self.buffers[frame.buf_idx], tw, th);
+        }
+
         let opacity = clamp_finite_f32(frame.spec.params.opacity, 0.0, 1.0);
         let opacity_u16 = round_ties_even_f32(opacity * 65535.0) as u16;
         let blend = frame.spec.params.blend_mode;
@@ -733,6 +755,11 @@ impl TileLayerStackF32 {
             clip_stack.push_mask_from_f32_buf(&self.buffers[frame.buf_idx], mask_mode, tw, th);
             self.active_bufs = frame.backdrop_idx.unwrap_or(frame.buf_idx);
             return;
+        }
+
+        #[cfg(feature = "filters")]
+        if let Some(crate::raster::filter::ImageFilter::ColorMatrix(cm)) = frame.spec.params.filter {
+            cm.apply_tile_f32(&mut self.buffers[frame.buf_idx], tw, th);
         }
 
         const INV65535: f32 = 1.0 / 65535.0;
